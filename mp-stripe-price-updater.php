@@ -47,6 +47,7 @@ class MP_Stripe_Price_Updater {
         // AJAX handlers
         add_action('wp_ajax_mpsp_get_memberships', array($this, 'ajax_get_memberships'));
         add_action('wp_ajax_mpsp_preview_subscriptions', array($this, 'ajax_preview_subscriptions'));
+        add_action('wp_ajax_mpsp_search_subscriptions', array($this, 'ajax_search_subscriptions'));
         add_action('wp_ajax_mpsp_save_rule', array($this, 'ajax_save_rule'));
         add_action('wp_ajax_mpsp_delete_rule', array($this, 'ajax_delete_rule'));
         add_action('wp_ajax_mpsp_enable_rule', array($this, 'ajax_enable_rule'));
@@ -245,6 +246,31 @@ class MP_Stripe_Price_Updater {
                                     <option value="">-- Select Membership --</option>
                                 </select>
                                 <p class="description">Choose which membership to target for price updates.</p>
+                            </td>
+                        </tr>
+                        
+                        <tr id="target_row" style="display:none;">
+                            <th scope="row">Who to Update</th>
+                            <td>
+                                <fieldset>
+                                    <label>
+                                        <input type="radio" name="mpsp_target_type" value="all" checked>
+                                        All members matching the filters below
+                                    </label><br>
+                                    <label>
+                                        <input type="radio" name="mpsp_target_type" value="specific">
+                                        Specific members only
+                                    </label>
+                                </fieldset>
+
+                                <div id="mpsp_member_picker" style="display:none; margin-top: 15px;">
+                                    <input type="text" id="mpsp_member_search" class="regular-text" placeholder="Name, email, username, or sub_... ID" autocomplete="off" />
+                                    <button type="button" class="button" id="mpsp_member_search_button">Search</button>
+                                    <div id="mpsp_member_results" style="margin-top: 10px;"></div>
+                                    <h4 style="margin: 15px 0 5px;">Picked members (<span id="mpsp_selected_count">0</span>)</h4>
+                                    <div id="mpsp_selected_members"><p class="description">Nobody picked yet. Search above and click Add.</p></div>
+                                    <p class="description">Only the picked subscriptions get the new price. The price and billing filters don't apply.</p>
+                                </div>
                             </td>
                         </tr>
                         
@@ -671,6 +697,7 @@ class MP_Stripe_Price_Updater {
             // Gateway selection handler
             $('#mpsp_gateway_id').on('change', function() {
                 var gatewayId = $(this).val();
+                clearPickedMembers();
                 if (gatewayId) {
                     $('#membership_row').show();
                     loadMemberships(gatewayId);
@@ -692,11 +719,133 @@ class MP_Stripe_Price_Updater {
             
             // Membership selection handler
             $('#mpsp_membership_id').on('change', function() {
+                // Picked subscriptions belong to one membership, so start over when it changes
+                clearPickedMembers();
                 if ($(this).val()) {
-                    $('#price_filter_row, #billing_terms_row, #new_price_row, #rule_name_row, #preview_button, #export_matching_button, #save_rule_button').show();
+                    $('#target_row, #new_price_row, #rule_name_row, #preview_button, #export_matching_button, #save_rule_button').show();
+                    updateTargetUI();
                 } else {
-                    $('#price_filter_row, #billing_terms_row, #new_price_row, #rule_name_row, #preview_button, #export_matching_button, #save_rule_button, #subscription_preview').hide();
+                    $('#target_row, #price_filter_row, #billing_terms_row, #new_price_row, #rule_name_row, #preview_button, #export_matching_button, #save_rule_button, #subscription_preview').hide();
                 }
+            });
+
+            // "Specific members" picker
+            var pickedMembers = {}; // MemberPress subscription ID => label
+            var pickedOrder = [];
+
+            function isSpecificTarget() {
+                return $('input[name="mpsp_target_type"]:checked').val() === 'specific';
+            }
+
+            function updateTargetUI() {
+                if (isSpecificTarget()) {
+                    $('#price_filter_row, #billing_terms_row').hide();
+                    $('#mpsp_member_picker').show();
+                } else {
+                    $('#price_filter_row, #billing_terms_row').show();
+                    $('#mpsp_member_picker').hide();
+                }
+            }
+
+            $('input[name="mpsp_target_type"]').on('change', function() {
+                updateTargetUI();
+                $('#subscription_preview').hide();
+            });
+
+            function clearPickedMembers() {
+                pickedMembers = {};
+                pickedOrder = [];
+                $('#mpsp_member_results').empty();
+                $('#mpsp_member_search').val('');
+                renderPickedMembers();
+            }
+
+            function renderPickedMembers() {
+                $('#mpsp_selected_count').text(pickedOrder.length);
+                if (pickedOrder.length === 0) {
+                    $('#mpsp_selected_members').html('<p class="description">Nobody picked yet. Search above and click Add.</p>');
+                    return;
+                }
+                var html = '<ul style="margin: 0;">';
+                pickedOrder.forEach(function(id) {
+                    html += '<li>' + mpspEsc(pickedMembers[id]) +
+                        ' <button type="button" class="button-link mpsp-remove-member" data-sub-id="' + id + '" style="color: #b32d2e;">Remove</button></li>';
+                });
+                html += '</ul>';
+                $('#mpsp_selected_members').html(html);
+            }
+
+            function memberLabel(item) {
+                return item.name + ' <' + item.email + '> | ' + item.stripe_id + ' | ' + item.price + ' every ' + item.billing;
+            }
+
+            function searchMembers() {
+                var term = $.trim($('#mpsp_member_search').val());
+                if (term.length < 2) {
+                    $('#mpsp_member_results').html('<p class="description">Type at least 2 characters.</p>');
+                    return;
+                }
+                $('#mpsp_member_results').html('<p>Searching...</p>');
+                $.post(mpsp_ajax.ajax_url, {
+                    action: 'mpsp_search_subscriptions',
+                    gateway_id: $('#mpsp_gateway_id').val(),
+                    membership_id: $('#mpsp_membership_id').val(),
+                    term: term,
+                    nonce: mpsp_ajax.nonce
+                }, function(response) {
+                    if (!response.success) {
+                        $('#mpsp_member_results').html('<p style="color: red;">' + mpspEsc(response.data) + '</p>');
+                        return;
+                    }
+                    if (response.data.length === 0) {
+                        $('#mpsp_member_results').html('<p class="description">No active subscriptions on this membership and gateway match that search.</p>');
+                        return;
+                    }
+                    var html = '<table class="widefat striped" style="max-width: 900px;"><thead><tr><th>Member</th><th>Email</th><th>Stripe ID</th><th>Current Price</th><th>Billing</th><th></th></tr></thead><tbody>';
+                    response.data.forEach(function(item) {
+                        var picked = pickedMembers.hasOwnProperty(item.id);
+                        html += '<tr>' +
+                            '<td>' + mpspEsc(item.name) + '</td>' +
+                            '<td>' + mpspEsc(item.email) + '</td>' +
+                            '<td>' + mpspEsc(item.stripe_id) + '</td>' +
+                            '<td>' + mpspEsc(item.price) + '</td>' +
+                            '<td>' + mpspEsc(item.billing) + '</td>' +
+                            '<td><button type="button" class="button button-small mpsp-add-member" data-sub-id="' + parseInt(item.id, 10) + '" data-label="' + mpspEsc(memberLabel(item)) + '"' + (picked ? ' disabled' : '') + '>' + (picked ? 'Added' : 'Add') + '</button></td>' +
+                            '</tr>';
+                    });
+                    html += '</tbody></table>';
+                    $('#mpsp_member_results').html(html);
+                }).fail(function() {
+                    $('#mpsp_member_results').html('<p style="color: red;">Search failed. Please try again.</p>');
+                });
+            }
+
+            $('#mpsp_member_search_button').on('click', searchMembers);
+            $('#mpsp_member_search').on('keydown', function(e) {
+                if (e.key === 'Enter') {
+                    e.preventDefault(); // don't submit the form
+                    searchMembers();
+                }
+            });
+
+            $(document).on('click', '.mpsp-add-member', function() {
+                var id = String($(this).data('sub-id'));
+                if (!pickedMembers.hasOwnProperty(id)) {
+                    pickedMembers[id] = $(this).attr('data-label');
+                    pickedOrder.push(id);
+                    renderPickedMembers();
+                }
+                $(this).prop('disabled', true).text('Added');
+                $('#subscription_preview').hide();
+            });
+
+            $(document).on('click', '.mpsp-remove-member', function() {
+                var id = String($(this).data('sub-id'));
+                delete pickedMembers[id];
+                pickedOrder = pickedOrder.filter(function(x) { return x !== id; });
+                renderPickedMembers();
+                $('.mpsp-add-member[data-sub-id="' + id + '"]').prop('disabled', false).text('Add');
+                $('#subscription_preview').hide();
             });
             
             // Preview button
@@ -752,7 +901,7 @@ class MP_Stripe_Price_Updater {
             });
             
             function hideAllRows() {
-                $('#membership_row, #price_filter_row, #billing_terms_row, #new_price_row, #price_includes_tax_row, #rule_name_row, #preview_button, #export_matching_button, #save_rule_button, #subscription_preview').hide();
+                $('#membership_row, #target_row, #price_filter_row, #billing_terms_row, #new_price_row, #price_includes_tax_row, #rule_name_row, #preview_button, #export_matching_button, #save_rule_button, #subscription_preview').hide();
             }
             
             function loadMemberships(gatewayId) {
@@ -1083,7 +1232,9 @@ class MP_Stripe_Price_Updater {
                     billing_period: $('input[name="mpsp_billing_period"]').val(),
                     billing_interval: $('select[name="mpsp_billing_interval"]').val(),
                     new_price: $('input[name="mpsp_new_price"]').val(),
-                    rule_name: $('input[name="mpsp_rule_name"]').val()
+                    rule_name: $('input[name="mpsp_rule_name"]').val(),
+                    target_type: isSpecificTarget() ? 'specific' : 'all',
+                    subscription_ids: isSpecificTarget() ? pickedOrder.join(',') : ''
                 };
             }
             
@@ -1103,6 +1254,14 @@ class MP_Stripe_Price_Updater {
                 if (requireName && !data.rule_name) {
                     alert('Please enter a rule name.');
                     return false;
+                }
+                
+                if (data.target_type === 'specific') {
+                    if (!data.subscription_ids) {
+                        alert('Pick at least one member, or switch "Who to Update" back to all matching members.');
+                        return false;
+                    }
+                    return true; // price and billing filters don't apply
                 }
                 
                 if (data.price_filter_type === 'range') {
@@ -1288,6 +1447,85 @@ class MP_Stripe_Price_Updater {
         wp_send_json_success($html);
     }
     
+    /**
+     * Turn a list of MemberPress subscription IDs (array or comma-separated string) into unique positive ints.
+     * An empty result means "no member targeting": the rule applies to everyone matching its filters.
+     */
+    private function parse_subscription_ids($value) {
+        if (is_string($value)) {
+            $value = explode(',', $value);
+        }
+        if (!is_array($value)) {
+            return array();
+        }
+        $ids = array_values(array_unique(array_filter(array_map('intval', $value), function ($id) {
+            return $id > 0;
+        })));
+        return array_slice($ids, 0, 1000);
+    }
+
+    /**
+     * Search a membership's active Stripe subscriptions on a gateway by member name, email, username,
+     * Stripe subscription ID (sub_...) or MemberPress subscription ID, for the "Specific members" picker.
+     */
+    public function ajax_search_subscriptions() {
+        if (!check_ajax_referer('mpsp_nonce', 'nonce', false)) {
+            wp_send_json_error('Invalid nonce');
+        }
+
+        if (!current_user_can('manage_options')) {
+            wp_send_json_error('Insufficient permissions');
+        }
+
+        global $wpdb;
+
+        $gateway_id = sanitize_text_field(wp_unslash($_POST['gateway_id'] ?? ''));
+        $membership_id = intval($_POST['membership_id'] ?? 0);
+        $term = trim(sanitize_text_field(wp_unslash($_POST['term'] ?? '')));
+
+        if ($gateway_id === '' || $membership_id <= 0) {
+            wp_send_json_error('Select a gateway and membership first.');
+        }
+        if (strlen($term) < 2) {
+            wp_send_json_error('Type at least 2 characters.');
+        }
+
+        $like = '%' . $wpdb->esc_like($term) . '%';
+        $rows = $wpdb->get_results($wpdb->prepare(
+            "SELECT s.id, s.subscr_id, s.price, s.period, s.period_type, u.ID AS user_id, u.display_name, u.user_email
+             FROM {$wpdb->prefix}mepr_subscriptions s
+             INNER JOIN {$wpdb->users} u ON s.user_id = u.ID
+             WHERE s.gateway = %s
+             AND s.product_id = %d
+             AND s.status = 'active'
+             AND s.subscr_id LIKE 'sub\\_%%'
+             AND (u.user_email LIKE %s OR u.display_name LIKE %s OR u.user_login LIKE %s OR s.subscr_id = %s OR s.id = %d)
+             ORDER BY u.display_name ASC, s.id ASC
+             LIMIT 25",
+            $gateway_id,
+            $membership_id,
+            $like,
+            $like,
+            $like,
+            $term,
+            intval($term)
+        ));
+
+        $results = array();
+        foreach ((array) $rows as $row) {
+            $results[] = array(
+                'id' => (int) $row->id,
+                'name' => $row->display_name,
+                'email' => $row->user_email,
+                'stripe_id' => $row->subscr_id,
+                'price' => html_entity_decode((string) MeprAppHelper::format_currency($row->price), ENT_QUOTES, 'UTF-8'),
+                'billing' => $row->period . ' ' . $row->period_type,
+            );
+        }
+
+        wp_send_json_success($results);
+    }
+
     public function ajax_preview_subscriptions() {
         if (!check_ajax_referer('mpsp_nonce', 'nonce', false)) {
             wp_send_json_error('Invalid nonce');
@@ -1477,6 +1715,16 @@ class MP_Stripe_Price_Updater {
         // Price entered by user - will be interpreted based on Stripe subscription's existing tax configuration
         $new_price = floatval($rule_data['new_price']);
 
+        // "Specific members" target: the picked MemberPress subscription IDs, stored comma-separated
+        $subscription_ids_value = null;
+        if (($rule_data['target_type'] ?? 'all') === 'specific') {
+            $picked_ids = $this->parse_subscription_ids($rule_data['subscription_ids'] ?? '');
+            if (empty($picked_ids)) {
+                wp_send_json_error('Pick at least one member subscription, or switch the target back to all matching members.');
+            }
+            $subscription_ids_value = implode(',', $picked_ids);
+        }
+
         // Create temporary rule object to check matching subscriptions
         $temp_rule = array(
             'gateway_id' => sanitize_text_field($rule_data['gateway_id']),
@@ -1487,6 +1735,7 @@ class MP_Stripe_Price_Updater {
             'specific_price' => !empty($rule_data['specific_price']) ? floatval($rule_data['specific_price']) : null,
             'billing_period' => !empty($rule_data['billing_period']) ? intval($rule_data['billing_period']) : null,
             'billing_interval' => !empty($rule_data['billing_interval']) ? sanitize_text_field($rule_data['billing_interval']) : null,
+            'subscription_ids' => $subscription_ids_value,
         );
         
         // Check for matching subscriptions before saving
@@ -1516,12 +1765,13 @@ class MP_Stripe_Price_Updater {
                 'specific_price' => !empty($rule_data['specific_price']) ? floatval($rule_data['specific_price']) : null,
                 'billing_period' => !empty($rule_data['billing_period']) ? intval($rule_data['billing_period']) : null,
                 'billing_interval' => !empty($rule_data['billing_interval']) ? sanitize_text_field($rule_data['billing_interval']) : null,
+                'subscription_ids' => $subscription_ids_value,
                 'new_price' => $new_price,
                 'enabled' => $enabled_status,
                 'created_at' => current_time('mysql'),
                 'updated_at' => current_time('mysql')
             ),
-            array('%s', '%s', '%d', '%s', '%f', '%f', '%f', '%d', '%s', '%f', '%d', '%s', '%s')
+            array('%s', '%s', '%d', '%s', '%f', '%f', '%f', '%d', '%s', '%s', '%f', '%d', '%s', '%s')
         );
         
         if ($result === false) {
@@ -2395,6 +2645,12 @@ class MP_Stripe_Price_Updater {
             AND s.subscr_id LIKE 'sub\\_%%'
         ";
         
+        // "Specific members" rules only ever touch the subscriptions picked for them
+        $target_ids = $this->parse_subscription_ids($criteria['subscription_ids'] ?? '');
+        if (!empty($target_ids)) {
+            $query .= ' AND s.id IN (' . implode(',', $target_ids) . ')';
+        }
+        
         // The subscr_id filter skips subscriptions with no real Stripe subscription yet, e.g. cart checkouts
         // that MemberPress activated with a local placeholder ID before Stripe created the subscription.
         $results = $wpdb->get_results($wpdb->prepare($query, $gateway_string, $criteria['membership_id']));
@@ -2426,14 +2682,15 @@ class MP_Stripe_Price_Updater {
                 continue;
             }
             
-            // Price filter
-            if (!$this->matches_price_criteria($subscription->price, $criteria)) {
-                continue;
-            }
-            
-            // Billing terms filter
-            if (!$this->matches_billing_terms($subscription, $criteria)) {
-                continue;
+            // Price and billing filters don't apply when members were picked by hand
+            if (empty($target_ids)) {
+                if (!$this->matches_price_criteria($subscription->price, $criteria)) {
+                    continue;
+                }
+                
+                if (!$this->matches_billing_terms($subscription, $criteria)) {
+                    continue;
+                }
             }
             
             $matching[] = array(
@@ -3604,7 +3861,11 @@ class MP_Stripe_Price_Updater {
                         <td><div class="mpsp-truncate" title="<?php echo esc_attr(get_the_title($rule['membership_id'])); ?>"><?php echo esc_html(get_the_title($rule['membership_id'])); ?></div></td>
                         <td>
                             <?php
-                            if ($rule['price_filter_type'] === 'specific') {
+                            $rule_target_ids = $this->parse_subscription_ids($rule['subscription_ids'] ?? '');
+                            if (!empty($rule_target_ids)) {
+                                $target_count = count($rule_target_ids);
+                                echo '<strong>' . esc_html(sprintf(_n('%d picked member', '%d picked members', $target_count, 'mpsp'), $target_count)) . '</strong>';
+                            } elseif ($rule['price_filter_type'] === 'specific') {
                                 echo esc_html(MeprAppHelper::format_currency($rule['specific_price']));
                             } else {
                                 $min = !empty($rule['min_price']) ? MeprAppHelper::format_currency($rule['min_price']) : 'Any';
@@ -3615,9 +3876,13 @@ class MP_Stripe_Price_Updater {
                         </td>
                         <td>
                             <?php
-                            $period = !empty($rule['billing_period']) ? $rule['billing_period'] : 'Any';
-                            $interval = !empty($rule['billing_interval']) ? $rule['billing_interval'] : 'Any';
-                            echo esc_html($period . ' ' . $interval);
+                            if (!empty($rule_target_ids)) {
+                                echo '&mdash;';
+                            } else {
+                                $period = !empty($rule['billing_period']) ? $rule['billing_period'] : 'Any';
+                                $interval = !empty($rule['billing_interval']) ? $rule['billing_interval'] : 'Any';
+                                echo esc_html($period . ' ' . $interval);
+                            }
                             ?>
                         </td>
                         <td><?php echo esc_html(MeprAppHelper::format_currency($rule['new_price'])); ?></td>
@@ -3773,6 +4038,7 @@ class MP_Stripe_Price_Updater {
             specific_price decimal(10,2) NULL,
             billing_period int(11) NULL,
             billing_interval varchar(20) NULL,
+            subscription_ids text NULL,
             new_price decimal(10,2) NOT NULL,
             price_includes_tax tinyint(1) NOT NULL DEFAULT 0,
             enabled tinyint(1) NOT NULL DEFAULT 1,

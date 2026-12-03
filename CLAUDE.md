@@ -112,6 +112,8 @@ Based on the detected configuration:
 
 ### User Workflow
 
+**Who to update:** either all members matching the price/billing filters, or **specific members** picked by hand. The picker searches the chosen membership's active Stripe subscriptions (name, email, username, `sub_...` ID or MemberPress subscription ID) via `ajax_search_subscriptions`. Picked MemberPress subscription IDs are stored comma-separated in the rule's `subscription_ids` column; when set, `get_matching_subscriptions()` limits the query to those IDs and ignores the price/billing filters. Everything else (jobs, safety checks, logs, email) is the same.
+
 1. **Select membership and filter criteria**
 2. **Enter new price** (single number - no checkbox needed)
 3. **Save and run**
