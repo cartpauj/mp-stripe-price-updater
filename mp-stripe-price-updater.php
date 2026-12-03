@@ -21,6 +21,8 @@ define('MPSP_VERSION', '1.3.8');
 // Main plugin class
 class MP_Stripe_Price_Updater {
 
+    private $holds_processing_lock = false;
+
     private static $instance = null;
 
     public static function get_instance() {
@@ -51,7 +53,6 @@ class MP_Stripe_Price_Updater {
         add_action('wp_ajax_mpsp_get_job_status', array($this, 'ajax_get_job_status'));
         add_action('wp_ajax_mpsp_cancel_job', array($this, 'ajax_cancel_job'));
         add_action('wp_ajax_mpsp_download_csv_report', array($this, 'ajax_download_csv_report'));
-        add_action('wp_ajax_mpsp_get_job_log', array($this, 'ajax_get_job_log'));
         add_action('wp_ajax_mpsp_get_job_entries', array($this, 'ajax_get_job_entries'));
         add_action('wp_ajax_mpsp_delete_job', array($this, 'ajax_delete_job'));
         add_action('wp_ajax_mpsp_purge_all_data', array($this, 'ajax_purge_all_data'));
@@ -906,7 +907,12 @@ class MP_Stripe_Price_Updater {
                 loadJobEntriesPage(jobId, 1);
             }
             
+            function mpspEsc(value) {
+                return $('<div>').text(value === null || value === undefined ? '' : String(value)).html().replace(/"/g, '&quot;');
+            }
+
             function loadJobEntriesPage(jobId, page) {
+                jobId = parseInt(jobId, 10);
                 $.post(mpsp_ajax.ajax_url, {
                     action: 'mpsp_get_job_entries_paginated',
                     job_id: jobId,
@@ -930,13 +936,13 @@ class MP_Stripe_Price_Updater {
                         }
                         
                         // Update modal content
-                        var contentHtml = '<h3 style="margin-top: 0; padding-right: 30px;">Job Log - ' + summary.rule_name + ' (Job #' + jobId + ')</h3>' +
+                        var contentHtml = '<h3 style="margin-top: 0; padding-right: 30px;">Job Log - ' + mpspEsc(summary.rule_name) + ' (Job #' + jobId + ')</h3>' +
                             '<div style="margin-bottom: 15px; padding: 10px; background: #f0f0f0; border-radius: 4px;">' +
                             '<strong>Summary:</strong> ' +
                             'Total: ' + summary.total_entries + ' entries | ' +
                             'Success: <span style="color: green;">' + summary.success_entries + '</span> | ' +
                             'Errors: <span style="color: red;">' + summary.error_entries + '</span> | ' +
-                            'Status: ' + summary.status.toUpperCase() +
+                            'Status: ' + mpspEsc(String(summary.status || '').toUpperCase()) +
                             '</div>' +
                             '<div style="margin-bottom: 15px;">' +
                             '<button type="button" onclick="exportJobEntries(' + jobId + ', \'all\')" class="button" style="margin-right: 10px;">Export All Entries CSV</button>';
@@ -957,15 +963,17 @@ class MP_Stripe_Price_Updater {
                         } else {
                             entries.forEach(function(entry) {
                                 var statusClass = entry.status === 'success' ? 'mpsp-status-success' : 'mpsp-status-error';
+                                var statusText = String(entry.status || '');
+                                var messageText = mpspEsc(entry.error_message || 'Success');
                                 contentHtml += '<tr>' +
-                                    '<td>' + entry.processed_at + '</td>' +
-                                    '<td>' + entry.subscription_id + '</td>' +
-                                    '<td>' + entry.user_display_name + '</td>' +
-                                    '<td>' + entry.old_price + '</td>' +
-                                    '<td>' + entry.new_price + '</td>' +
-                                    '<td><span class="' + statusClass + '">' + entry.status.charAt(0).toUpperCase() + entry.status.slice(1) + '</span></td>' +
-                                    '<td>' + entry.api_mode.toUpperCase() + '</td>' +
-                                    '<td><div class="mpsp-truncate" title="' + (entry.error_message || 'Success') + '">' + (entry.error_message || 'Success') + '</div></td>' +
+                                    '<td>' + mpspEsc(entry.processed_at) + '</td>' +
+                                    '<td>' + mpspEsc(entry.subscription_id) + '</td>' +
+                                    '<td>' + mpspEsc(entry.user_display_name) + '</td>' +
+                                    '<td>' + mpspEsc(entry.old_price) + '</td>' +
+                                    '<td>' + mpspEsc(entry.new_price) + '</td>' +
+                                    '<td><span class="' + statusClass + '">' + mpspEsc(statusText.charAt(0).toUpperCase() + statusText.slice(1)) + '</span></td>' +
+                                    '<td>' + mpspEsc(String(entry.api_mode || '').toUpperCase()) + '</td>' +
+                                    '<td><div class="mpsp-truncate" title="' + messageText + '">' + messageText + '</div></td>' +
                                     '</tr>';
                             });
                         }
@@ -1027,6 +1035,7 @@ class MP_Stripe_Price_Updater {
             // Make functions globally accessible
             window.closeJobEntriesModal = closeJobEntriesModal;
             window.exportJobEntries = exportJobEntries;
+            window.loadJobEntriesPage = loadJobEntriesPage;
             
             function purgeAllData() {
                 if (!confirm('WARNING: This will delete ALL rules, jobs, and entries permanently. This action cannot be undone!\n\nAre you sure you want to proceed?')) {
@@ -1223,6 +1232,8 @@ class MP_Stripe_Price_Updater {
                     } else {
                         $('#mpsp-job-status').hide();
                         alert('Error starting processing: ' + (response.data || 'Unknown error'));
+                        // A job may already be running (that's one reason this can fail), so show it
+                        checkJobStatus();
                     }
                 }).fail(function(xhr, status, error) {
                     $('#mpsp-job-status').hide();
@@ -1386,8 +1397,8 @@ class MP_Stripe_Price_Updater {
             $user = $sub_data['user'];
             
             fputcsv($output, array(
-                $user->display_name,
-                $user->user_email,
+                $this->csv_safe_text($user->display_name),
+                $this->csv_safe_text($user->user_email),
                 $user->ID,
                 $sub->id,
                 $sub->subscr_id,
@@ -1405,6 +1416,40 @@ class MP_Stripe_Price_Updater {
         exit();
     }
     
+    /**
+     * One update run at a time (cron batch or the immediate "Process Now" step). Without this, a
+     * double click or a cron run landing mid-request can start two jobs, or update the same
+     * subscription twice and overwrite each other's job counts.
+     *
+     * Uses a MySQL named lock, which is released automatically if PHP dies. If the database can't
+     * do named locks (GET_LOCK returns NULL), carry on unlocked rather than block all processing.
+     */
+    private function acquire_processing_lock() {
+        global $wpdb;
+        $result = $wpdb->get_var($wpdb->prepare('SELECT GET_LOCK(%s, 0)', $this->processing_lock_name()));
+        if ($result === null) {
+            return true;
+        }
+        if ((string) $result !== '1') {
+            return false;
+        }
+        $this->holds_processing_lock = true;
+        return true;
+    }
+
+    public function release_processing_lock() {
+        global $wpdb;
+        if ($this->holds_processing_lock) {
+            $wpdb->get_var($wpdb->prepare('SELECT RELEASE_LOCK(%s)', $this->processing_lock_name()));
+            $this->holds_processing_lock = false;
+        }
+    }
+
+    private function processing_lock_name() {
+        global $wpdb;
+        return substr($wpdb->prefix . 'mpsp_processing', 0, 64);
+    }
+
     private function has_active_job() {
         global $wpdb;
         $active_job = $wpdb->get_var("SELECT COUNT(*) FROM {$wpdb->prefix}mpsp_jobs WHERE current_job = 1");
@@ -1516,6 +1561,14 @@ class MP_Stripe_Price_Updater {
         
         if (empty($rule_id)) {
             wp_send_json_error('Rule ID is required');
+        }
+        
+        $is_running = $wpdb->get_var($wpdb->prepare(
+            "SELECT COUNT(*) FROM {$wpdb->prefix}mpsp_jobs WHERE rule_id = %d AND (status = 'running' OR current_job = 1)",
+            $rule_id
+        ));
+        if ($is_running) {
+            wp_send_json_error('This rule has a job still running. Cancel it first, then delete the rule.');
         }
         
         // Check if rule exists
@@ -1743,47 +1796,6 @@ class MP_Stripe_Price_Updater {
         wp_send_json_error('Invalid request');
     }
     
-    public function ajax_get_job_log() {
-        if (!check_ajax_referer('mpsp_nonce', 'nonce', false)) {
-            wp_send_json_error('Invalid nonce');
-        }
-        
-        if (!current_user_can('manage_options')) {
-            wp_send_json_error('Insufficient permissions');
-        }
-        
-        global $wpdb;
-        $job_id = intval($_POST['job_id']);
-        
-        if (empty($job_id)) {
-            wp_send_json_error('Job ID is required');
-        }
-        
-        // Get entries for this job from the database
-        $entries = $wpdb->get_results($wpdb->prepare("
-            SELECT e.*, u.display_name as user_display_name, u.user_email
-            FROM {$wpdb->prefix}mpsp_entries e
-            LEFT JOIN {$wpdb->users} u ON e.user_id = u.ID
-            WHERE e.job_id = %d
-            ORDER BY e.processed_at DESC
-        ", $job_id), ARRAY_A);
-        
-        // Format entries for display
-        $job_log_entries = array();
-        foreach ($entries as $entry) {
-            $job_log_entries[] = array(
-                'updated_at' => date('Y-m-d H:i:s', strtotime($entry['processed_at'])),
-                'subscription_id' => $entry['subscription_id'],
-                'old_price' => MeprAppHelper::format_currency($entry['old_price']),
-                'new_price' => MeprAppHelper::format_currency($entry['new_price']),
-                'status' => $entry['status'],
-                'message' => !empty($entry['error_message']) ? $entry['error_message'] : 'Success'
-            );
-        }
-        
-        wp_send_json_success($job_log_entries);
-    }
-    
     public function ajax_get_job_entries() {
         if (!check_ajax_referer('mpsp_nonce', 'nonce', false)) {
             wp_send_json_error('Invalid nonce');
@@ -1886,8 +1898,8 @@ class MP_Stripe_Price_Updater {
                 'processed_at' => date('Y-m-d H:i:s', strtotime($entry['processed_at'])),
                 'subscription_id' => $entry['subscription_id'],
                 'user_display_name' => $entry['user_display_name'] . ' (' . $entry['user_email'] . ')',
-                'old_price' => MeprAppHelper::format_currency($entry['old_price']),
-                'new_price' => MeprAppHelper::format_currency($entry['new_price']),
+                'old_price' => html_entity_decode((string) MeprAppHelper::format_currency($entry['old_price']), ENT_QUOTES, 'UTF-8'),
+                'new_price' => html_entity_decode((string) MeprAppHelper::format_currency($entry['new_price']), ENT_QUOTES, 'UTF-8'),
                 'status' => $entry['status'],
                 'api_mode' => $entry['api_mode'],
                 'error_message' => $entry['error_message']
@@ -1993,8 +2005,8 @@ class MP_Stripe_Price_Updater {
         foreach ($entries as $entry) {
             fputcsv($output, array(
                 $entry['processed_at'],
-                $entry['user_display_name'],
-                $entry['user_email'],
+                $this->csv_safe_text($entry['user_display_name']),
+                $this->csv_safe_text($entry['user_email']),
                 $entry['user_id'],
                 $entry['subscription_id'],
                 $entry['stripe_subscription_id'],
@@ -2004,7 +2016,7 @@ class MP_Stripe_Price_Updater {
                 ucfirst($entry['status']),
                 strtoupper($entry['api_mode']),
                 $entry['stripe_price_id'],
-                $entry['error_message']
+                $this->csv_safe_text($entry['error_message'])
             ));
         }
         
@@ -2026,6 +2038,14 @@ class MP_Stripe_Price_Updater {
         
         if (empty($job_id)) {
             wp_send_json_error('Job ID is required');
+        }
+        
+        $is_running = $wpdb->get_var($wpdb->prepare(
+            "SELECT COUNT(*) FROM {$wpdb->prefix}mpsp_jobs WHERE id = %d AND (status = 'running' OR current_job = 1)",
+            $job_id
+        ));
+        if ($is_running) {
+            wp_send_json_error('This job is still running. Cancel it first, then delete it.');
         }
         
         // Delete entries first
@@ -2063,6 +2083,10 @@ class MP_Stripe_Price_Updater {
         
         global $wpdb;
         
+        if ($this->has_active_job() || $wpdb->get_var("SELECT COUNT(*) FROM {$wpdb->prefix}mpsp_jobs WHERE status = 'running'")) {
+            wp_send_json_error('A job is still running. Cancel it first, then purge.');
+        }
+        
         // Get counts before deletion
         $entries_count = $wpdb->get_var("SELECT COUNT(*) FROM {$wpdb->prefix}mpsp_entries");
         $jobs_count = $wpdb->get_var("SELECT COUNT(*) FROM {$wpdb->prefix}mpsp_jobs");
@@ -2095,6 +2119,16 @@ class MP_Stripe_Price_Updater {
             $rule_id = intval($_POST['rule_id']);
             if (empty($rule_id)) {
                 wp_send_json_error('Rule ID is required');
+            }
+            
+            // wp_send_json_* exits without running finally blocks, so release the lock on shutdown
+            if (!$this->acquire_processing_lock()) {
+                wp_send_json_error('Another update is running right now. This rule will start automatically within a few minutes.');
+            }
+            register_shutdown_function(array($this, 'release_processing_lock'));
+            
+            if ($this->has_active_job()) {
+                wp_send_json_error('A job is already running. This rule will start automatically after it finishes, or you can cancel the running job.');
             }
             
             global $wpdb;
@@ -2131,9 +2165,10 @@ class MP_Stripe_Price_Updater {
                         'error_count' => 0,
                         'started_at' => current_time('mysql'),
                         'last_activity_at' => current_time('mysql'),
-                        'current_job' => 1
+                        'current_job' => 1,
+                        'retry_failed' => 1 // "Process Now" retries subscriptions that failed before
                     ),
-                    array('%d', '%s', '%d', '%d', '%d', '%d', '%s', '%s', '%d')
+                    array('%d', '%s', '%d', '%d', '%d', '%d', '%s', '%s', '%d', '%d')
                 );
                 
                 if ($job_id) {
@@ -2148,8 +2183,7 @@ class MP_Stripe_Price_Updater {
                         $job_id
                     ), ARRAY_A);
                     
-                    $is_completed = ($updated_job['status'] === 'completed') || 
-                                   ($updated_job['processed_count'] >= $updated_job['total_subscriptions']);
+                    $is_completed = ($updated_job['status'] === 'completed');
                     
                     wp_send_json_success(array(
                         'message' => $is_completed ? 'Processing completed' : 'Processing started',
@@ -2222,6 +2256,8 @@ class MP_Stripe_Price_Updater {
                     $rule_with_tax_info['stripe_tax_is_inclusive'] = $stripe_result['stripe_tax_is_inclusive'] ?? false;
                     $rule_with_tax_info['stripe_has_tax'] = $stripe_result['stripe_has_tax'] ?? true;
                     $rule_with_tax_info['charged_price'] = $stripe_result['charged_price'] ?? $rule['new_price'];
+                    $rule_with_tax_info['vat_removed_ratio'] = $stripe_result['vat_removed_ratio'] ?? 0;
+                    $rule_with_tax_info['currency'] = $stripe_result['currency'] ?? '';
                     $mp_result = $this->update_memberpress_subscription($subscription, $rule_with_tax_info);
                     
                     if ($mp_result['success']) {
@@ -2231,7 +2267,7 @@ class MP_Stripe_Price_Updater {
                         $api_mode = $stripe_result['api_mode'] ?? 'unknown';
                     } else {
                         $status = 'error';
-                        $error_message = 'MemberPress update failed: ' . $mp_result['message'];
+                        $error_message = 'Stripe was updated but MemberPress was not (' . $mp_result['message'] . '). Re-enable this rule to retry it.';
                     }
                 } else {
                     $status = 'error';
@@ -2269,16 +2305,7 @@ class MP_Stripe_Price_Updater {
             );
             
             if ($job_update_result !== false) {
-                // Check if job is complete (all subscriptions processed)
-                $job_data = $wpdb->get_row($wpdb->prepare(
-                    "SELECT total_subscriptions, processed_count FROM {$wpdb->prefix}mpsp_jobs WHERE id = %d",
-                    $job_id
-                ), ARRAY_A);
-                
-                if ($job_data && $job_data['processed_count'] >= $job_data['total_subscriptions']) {
-                    // Job is complete, mark it as completed
-                    $this->complete_job($job_id, $rule);
-                }
+                $this->maybe_complete_job($job_id, $rule);
             }
             
         } catch (\Throwable $e) {
@@ -2310,16 +2337,7 @@ class MP_Stripe_Price_Updater {
             );
             
             if ($job_update_result !== false) {
-                // Check if job is complete (all subscriptions processed, even with errors)
-                $job_data = $wpdb->get_row($wpdb->prepare(
-                    "SELECT total_subscriptions, processed_count FROM {$wpdb->prefix}mpsp_jobs WHERE id = %d",
-                    $job_id
-                ), ARRAY_A);
-                
-                if ($job_data && $job_data['processed_count'] >= $job_data['total_subscriptions']) {
-                    // Job is complete, mark it as completed
-                    $this->complete_job($job_id, $rule);
-                }
+                $this->maybe_complete_job($job_id, $rule);
             }
         }
     }
@@ -2396,8 +2414,15 @@ class MP_Stripe_Price_Updater {
                 continue;
             }
             
-            // Skip subscriptions that already have the target price
-            if (isset($criteria['new_price']) && abs($subscription->price - floatval($criteria['new_price'])) < 0.01) {
+            // Skip subscriptions that already have the target price. Only trust the stored price when nothing
+            // changes its meaning: MemberPress stores the subtotal after coupons, while the rule price can be
+            // a tax-inclusive total or a pre-coupon price. Anything else is processed, which is harmless if it
+            // was already right (same price in Stripe, same numbers in MemberPress).
+            if (isset($criteria['new_price'])
+                && empty($subscription->coupon_id)
+                && floatval($subscription->tax_amount) == 0
+                && floatval($subscription->tax_reversal_amount ?? 0) == 0
+                && abs($subscription->price - floatval($criteria['new_price'])) < 0.01) {
                 continue;
             }
             
@@ -2451,10 +2476,18 @@ class MP_Stripe_Price_Updater {
     }
     
     public function process_price_updates() {
-        global $wpdb;
+        if (!$this->acquire_processing_lock()) {
+            return; // Another run (cron or Process Now) is already working; it'll be picked up next time
+        }
+        try {
+            $this->run_price_updates();
+        } finally {
+            $this->release_processing_lock();
+        }
+    }
 
-        
-        // Note: Removed the early exit check - we want to continue existing jobs
+    private function run_price_updates() {
+        global $wpdb;
         
         // Check if MemberPress is still available
         if (!class_exists('MeprOptions') || !class_exists('MeprSubscription')) {
@@ -2562,9 +2595,10 @@ class MP_Stripe_Price_Updater {
                 'error_count' => 0,
                 'started_at' => current_time('mysql'),
                 'last_activity_at' => current_time('mysql'),
-                'current_job' => 1
+                'current_job' => 1,
+                'retry_failed' => 0 // Automatic runs leave earlier failures alone
             ),
-            array('%d', '%s', '%d', '%d', '%d', '%d', '%s', '%s', '%d')
+            array('%d', '%s', '%d', '%d', '%d', '%d', '%s', '%s', '%d', '%d')
         );
         
         if ($job_id === false) {
@@ -2592,22 +2626,7 @@ class MP_Stripe_Price_Updater {
             return;
         }
         
-        // Get all matching subscriptions for this rule
-        $all_matching_subscriptions = $this->get_matching_subscriptions($rule);
-        
-        // Get subscription IDs that have already been processed in this job
-        $processed_subscription_ids = $wpdb->get_col($wpdb->prepare(
-            "SELECT subscription_id FROM {$wpdb->prefix}mpsp_entries WHERE job_id = %d",
-            $existing_job['id']
-        ));
-        
-        // Filter out already processed subscriptions
-        $remaining_subscriptions = array();
-        foreach ($all_matching_subscriptions as $sub_data) {
-            if (!in_array($sub_data['subscription']->id, $processed_subscription_ids)) {
-                $remaining_subscriptions[] = $sub_data;
-            }
-        }
+        $remaining_subscriptions = $this->get_remaining_job_subscriptions($existing_job, $rule);
         
         // Check if job is complete
         if (empty($remaining_subscriptions)) {
@@ -2624,6 +2643,48 @@ class MP_Stripe_Price_Updater {
         $this->process_job_subscriptions($existing_job['id'], $rule, $subscriptions_to_process);
     }
     
+    /**
+     * Subscriptions this job still has to do. Uses the same pool the job started with: a cron-started job
+     * leaves earlier failures alone, a "Process Now" job retries them. Mixing the two made jobs count
+     * failures from other jobs and call themselves done while subscriptions were still untouched.
+     */
+    private function get_remaining_job_subscriptions($job, $rule) {
+        global $wpdb;
+
+        $all_matching_subscriptions = $this->get_matching_subscriptions($rule, empty($job['retry_failed']));
+
+        $processed_subscription_ids = array_map('intval', $wpdb->get_col($wpdb->prepare(
+            "SELECT subscription_id FROM {$wpdb->prefix}mpsp_entries WHERE job_id = %d",
+            $job['id']
+        )));
+
+        $remaining_subscriptions = array();
+        foreach ($all_matching_subscriptions as $sub_data) {
+            if (!in_array((int) $sub_data['subscription']->id, $processed_subscription_ids, true)) {
+                $remaining_subscriptions[] = $sub_data;
+            }
+        }
+
+        return $remaining_subscriptions;
+    }
+
+    /**
+     * Finish the job once nothing is left to do. Decided by what's actually left, not by comparing
+     * counters with the starting total, which drift when subscriptions join or leave the pool mid-job.
+     */
+    private function maybe_complete_job($job_id, $rule) {
+        global $wpdb;
+
+        $job = $wpdb->get_row($wpdb->prepare(
+            "SELECT * FROM {$wpdb->prefix}mpsp_jobs WHERE id = %d AND status = 'running'",
+            $job_id
+        ), ARRAY_A);
+
+        if ($job && empty($this->get_remaining_job_subscriptions($job, $rule))) {
+            $this->complete_job($job_id, $rule);
+        }
+    }
+
     private function check_and_auto_disable_rule($rule) {
         global $wpdb;
         
@@ -2674,12 +2735,12 @@ class MP_Stripe_Price_Updater {
         $max_execution_time = apply_filters('mpsp_max_execution_time', 120); // 2 minutes default
         
         foreach ($matching_subscriptions as $sub_data) {
-            // Check if job was cancelled
-            $current_job = $wpdb->get_row($wpdb->prepare(
-                "SELECT * FROM {$wpdb->prefix}mpsp_jobs WHERE id = %d AND status = 'cancelled'",
+            // Stop if the job was cancelled, failed, or deleted out from under us
+            $job_status = $wpdb->get_var($wpdb->prepare(
+                "SELECT status FROM {$wpdb->prefix}mpsp_jobs WHERE id = %d",
                 $job_id
             ));
-            if ($current_job) {
+            if ($job_status !== 'running') {
                 break;
             }
             
@@ -2742,6 +2803,8 @@ class MP_Stripe_Price_Updater {
                     $rule_with_tax_info['stripe_tax_is_inclusive'] = $stripe_result['stripe_tax_is_inclusive'] ?? false;
                     $rule_with_tax_info['stripe_has_tax'] = $stripe_result['stripe_has_tax'] ?? true;
                     $rule_with_tax_info['charged_price'] = $stripe_result['charged_price'] ?? $rule['new_price'];
+                    $rule_with_tax_info['vat_removed_ratio'] = $stripe_result['vat_removed_ratio'] ?? 0;
+                    $rule_with_tax_info['currency'] = $stripe_result['currency'] ?? '';
                     $mp_result = $this->update_memberpress_subscription($subscription, $rule_with_tax_info);
                     
                     if ($mp_result['success']) {
@@ -2753,7 +2816,7 @@ class MP_Stripe_Price_Updater {
                         $error_count++;
                         $processed_count++;
                         $status = 'error';
-                        $error_message = 'MemberPress update failed: ' . $mp_result['message'];
+                        $error_message = 'Stripe was updated but MemberPress was not (' . $mp_result['message'] . '). Re-enable this rule to retry it.';
                     }
                 } else {
                     $error_count++;
@@ -2810,17 +2873,7 @@ class MP_Stripe_Price_Updater {
             );
         }
         
-        // Check if there are more subscriptions to process before completing
-        // Get the job's original total count and compare with actual processed count
-        $current_job = $wpdb->get_row($wpdb->prepare(
-            "SELECT total_subscriptions, processed_count FROM {$wpdb->prefix}mpsp_jobs WHERE id = %d",
-            $job_id
-        ), ARRAY_A);
-        
-        // Only complete job if we've processed all subscriptions from the original total
-        if ($current_job && $current_job['processed_count'] >= $current_job['total_subscriptions']) {
-            $this->complete_job($job_id, $rule);
-        }
+        $this->maybe_complete_job($job_id, $rule);
     }
     
     private function complete_job($job_id, $rule) {
@@ -2869,10 +2922,24 @@ class MP_Stripe_Price_Updater {
             
             // Generate job report and send admin email notification
             $job_report = $this->generate_job_report($current_job);
-            $this->send_completion_email($rule, $current_job['processed_count'], $current_job['error_count'], array(), $was_cancelled, $job_report);
+            // Count results from the log itself: the job's running counters can include failures in
+            // "processed" and miss rows left 'processing' when PHP died mid-update.
+            $result_counts = $wpdb->get_results($wpdb->prepare(
+                "SELECT status, COUNT(*) AS cnt FROM {$wpdb->prefix}mpsp_entries WHERE job_id = %d GROUP BY status",
+                $current_job['id']
+            ), OBJECT_K);
+            $result_totals = array(
+                'success' => isset($result_counts['success']) ? intval($result_counts['success']->cnt) : 0,
+                'error' => isset($result_counts['error']) ? intval($result_counts['error']->cnt) : 0,
+                'processing' => isset($result_counts['processing']) ? intval($result_counts['processing']->cnt) : 0,
+            );
+            $this->send_completion_email($rule, $result_totals, $was_cancelled, $job_report);
             
-            // Auto-disable the rule if it has no more work to do (now that job is marked completed)
-            $this->check_and_auto_disable_rule($rule);
+            // Auto-disable the rule if it has no more work to do (now that job is marked completed).
+            // Earlier failures don't count as work: automatic runs skip them.
+            if (empty($this->get_matching_subscriptions($rule, true))) {
+                $this->check_and_auto_disable_rule($rule);
+            }
         } catch (\Throwable $e) {
             error_log('Error completing job: ' . $e->getMessage());
             // Ensure job status is cleared even if completion fails
@@ -2936,12 +3003,12 @@ class MP_Stripe_Price_Updater {
                     $csv_content .= sprintf(
                         "%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n",
                         $this->escape_csv($entry['subscription_id'] ?? ''),
-                        $this->escape_csv($entry['user_email'] ?? ''),
-                        $this->escape_csv($entry['user_name'] ?? ''),
+                        $this->escape_csv($this->csv_safe_text($entry['user_email'] ?? '')),
+                        $this->escape_csv($this->csv_safe_text($entry['user_name'] ?? '')),
                         $this->escape_csv($entry['old_price'] ?? ''),
                         $this->escape_csv($entry['new_price'] ?? ''),
                         $this->escape_csv($entry['status'] ?? ''),
-                        $this->escape_csv($entry['error_message'] ?? ''),
+                        $this->escape_csv($this->csv_safe_text($entry['error_message'] ?? '')),
                         $this->escape_csv($entry['stripe_subscription_id'] ?? ''),
                         $this->escape_csv($entry['api_mode'] ?? ''),
                         $this->escape_csv($entry['stripe_price_id'] ?? ''),
@@ -2957,6 +3024,18 @@ class MP_Stripe_Price_Updater {
         }
     }
     
+    /**
+     * Stop member-controlled text (display names, emails) from running as a formula when the CSV is
+     * opened in Excel or Sheets. Only used on text columns, so prices and IDs are left untouched.
+     */
+    private function csv_safe_text($value) {
+        $value = (string) $value;
+        if ($value !== '' && in_array($value[0], array('=', '+', '-', '@', "\t", "\r"), true)) {
+            return "'" . $value;
+        }
+        return $value;
+    }
+
     private function escape_csv($value) {
         try {
             // Convert to string and handle null values
@@ -2972,7 +3051,7 @@ class MP_Stripe_Price_Updater {
         }
     }
     
-    private function send_completion_email($rule, $processed_count, $error_count, $errors, $was_cancelled, $job_report) {
+    private function send_completion_email($rule, $result_totals, $was_cancelled, $job_report) {
         $subject = $was_cancelled ? 
             'MemberPress Stripe Price Update Job Cancelled' : 
             'MemberPress Stripe Price Update Job Completed';
@@ -2984,19 +3063,12 @@ class MP_Stripe_Price_Updater {
         $message .= "Started: {$job_report['started_at']}\n";
         $message .= "Completed: {$job_report['completed_at']}\n\n";
         $message .= "Results:\n";
-        $message .= "- Successfully processed: {$processed_count} subscriptions\n";
-        $message .= "- Errors: {$error_count}\n\n";
-        
-        if (!empty($errors)) {
-            $message .= "Error Summary:\n";
-            foreach (array_slice($errors, 0, 5) as $error) { // Limit to first 5 errors in email
-                $message .= "- {$error}\n";
-            }
-            if (count($errors) > 5) {
-                $message .= "... and " . (count($errors) - 5) . " more errors. See attached CSV report for full details.\n";
-            }
-            $message .= "\n";
+        $message .= "- Updated: {$result_totals['success']} subscriptions\n";
+        $message .= "- Errors: {$result_totals['error']}\n";
+        if ($result_totals['processing'] > 0) {
+            $message .= "- Unknown result (stopped mid-update, check these in Stripe): {$result_totals['processing']}\n";
         }
+        $message .= "\n";
         
         $message .= "A detailed CSV report is attached with information about each subscription processed.\n\n";
         $message .= "You can view detailed reports in the MemberPress Stripe Price Updater plugin admin page.\n";
@@ -3007,17 +3079,22 @@ class MP_Stripe_Price_Updater {
         
         $attachments = array();
         $temp_file = '';
+        $temp_dir = '';
         
         try {
-            // Create temporary file for attachment
-            $upload_dir = wp_upload_dir();
-            if (!empty($upload_dir['basedir']) && is_writable($upload_dir['basedir'])) {
-                $temp_file = $upload_dir['basedir'] . '/' . $csv_filename;
+            // The CSV lists member emails, so never put it in the public uploads folder. Use the
+            // system temp dir, inside a random folder so the URL can't be guessed if that temp dir
+            // happens to be web-accessible (get_temp_dir() can fall back to wp-content).
+            $temp_dir = trailingslashit(get_temp_dir()) . 'mpsp-' . wp_generate_password(20, false, false);
+            if (wp_mkdir_p($temp_dir)) {
+                $temp_file = $temp_dir . '/' . $csv_filename;
                 $file_created = file_put_contents($temp_file, $csv_content);
                 
                 if ($file_created !== false && file_exists($temp_file)) {
                     $attachments = array($temp_file);
                 }
+            } else {
+                $temp_dir = '';
             }
         } catch (\Throwable $e) {
             error_log('Failed to create CSV attachment: ' . $e->getMessage());
@@ -3051,13 +3128,16 @@ class MP_Stripe_Price_Updater {
             error_log('Failed to send completion email: ' . $e->getMessage());
         }
         
-        // Clean up temporary file
-        if (!empty($temp_file) && file_exists($temp_file)) {
-            try {
+        // Clean up temporary file and its folder
+        try {
+            if (!empty($temp_file) && file_exists($temp_file)) {
                 unlink($temp_file);
-            } catch (\Throwable $e) {
-                error_log('Failed to clean up temporary file: ' . $e->getMessage());
             }
+            if (!empty($temp_dir) && is_dir($temp_dir)) {
+                rmdir($temp_dir);
+            }
+        } catch (\Throwable $e) {
+            error_log('Failed to clean up temporary file: ' . $e->getMessage());
         }
     }
 
@@ -3103,25 +3183,29 @@ class MP_Stripe_Price_Updater {
             // Coupons: MemberPress puts the full price on the Stripe subscription and attaches a Stripe coupon for the
             // discount, while it stores the discounted price itself. The coupon stays after the price change, so
             // Stripe will charge the new price minus the discount; MemberPress must store that same amount.
-            $charged_price = floatval($rule['new_price']);
+            // The discounted amount is worked out further down, once the price sent to Stripe is known.
             $coupon = $stripe_sub['discount']['coupon'] ?? null;
+
+            // Some subscriptions have an ongoing MemberPress coupon baked into the Stripe price instead of a Stripe
+            // coupon (resumed subscriptions, paid trial + coupon at Checkout, coupon below the minimum charge).
+            // Sending the rule's full price would silently remove their discount, so leave these for a human.
+            if (empty($coupon) && !empty($subscription->coupon_id) && class_exists('MeprCoupon')) {
+                $mp_coupon = new MeprCoupon($subscription->coupon_id);
+                $mp_product = new MeprProduct($subscription->product_id);
+                $mode = method_exists($mp_coupon, 'get_discount_mode') ? $mp_coupon->get_discount_mode($mp_product) : ($mp_coupon->discount_mode ?? 'standard');
+                if (!empty($mp_coupon->ID) && $mode === 'standard') {
+                    return array(
+                        'success' => false,
+                        'message' => 'Subscription has an ongoing MemberPress coupon that is built into its Stripe price (no Stripe coupon). Changing the price would remove the discount. Skipped; update this subscription manually.'
+                    );
+                }
+            }
             if (!empty($coupon)) {
                 if (($coupon['duration'] ?? '') !== 'forever') {
                     return array(
                         'success' => false,
                         'message' => sprintf('Subscription has a limited-time Stripe coupon (%s, duration: %s). Skipped; update this subscription manually.', $coupon['id'] ?? '?', $coupon['duration'] ?? '?')
                     );
-                }
-                if (!empty($coupon['percent_off'])) {
-                    $charged_price = $charged_price * (1 - floatval($coupon['percent_off']) / 100);
-                } elseif (!empty($coupon['amount_off'])) {
-                    $coupon_currency = strtoupper($coupon['currency'] ?? $stripe_sub['currency'] ?? '');
-                    $zero_decimal = method_exists('MeprUtils', 'is_zero_decimal_currency') && MeprUtils::is_zero_decimal_currency($coupon_currency);
-                    $charged_price -= $zero_decimal ? floatval($coupon['amount_off']) : floatval($coupon['amount_off']) / 100;
-                }
-                $charged_price = round($charged_price, 2);
-                if ($charged_price <= 0) {
-                    return array('success' => false, 'message' => 'Subscription coupon would bring the new price to zero or below. Skipped; update this subscription manually.');
                 }
             }
 
@@ -3135,18 +3219,23 @@ class MP_Stripe_Price_Updater {
                 // With automatic tax, inclusive/exclusive lives on the price's tax_behavior
                 $existing_tax_is_inclusive = ($stripe_sub['items']['data'][0]['price']['tax_behavior'] ?? '') === 'inclusive';
             } elseif (!empty($stripe_sub['items']['data'][0]['tax_rates']) && is_array($stripe_sub['items']['data'][0]['tax_rates'])) {
-                $tax_rate_id = $stripe_sub['items']['data'][0]['tax_rates'][0]['id'] ?? null;
-                if ($tax_rate_id) {
+                $first_tax_rate = $stripe_sub['items']['data'][0]['tax_rates'][0];
+                if (is_array($first_tax_rate) && isset($first_tax_rate['inclusive'])) {
+                    // Stripe returns the full tax rate object on the subscription item
+                    $existing_tax_is_inclusive = !empty($first_tax_rate['inclusive']);
+                } else {
+                    $tax_rate_id = is_array($first_tax_rate) ? ($first_tax_rate['id'] ?? null) : $first_tax_rate;
+                    // Never guess here: guessing "exclusive" on an inclusive subscription adds tax on top
+                    // of the new price and overcharges the customer. Fail this one instead; it can be retried.
                     try {
-                        // Look up the tax rate to check if it's inclusive
-                        $tax_rate_obj = $gateway->send_stripe_request("tax_rates/{$tax_rate_id}", array(), 'get');
-                        if (!empty($tax_rate_obj['inclusive'])) {
-                            $existing_tax_is_inclusive = true;
-                        }
+                        $tax_rate_obj = $tax_rate_id ? $gateway->send_stripe_request("tax_rates/{$tax_rate_id}", array(), 'get') : null;
                     } catch (\Throwable $e) {
-                        // If we can't retrieve the tax rate, assume exclusive as default
-                        error_log("MPSP: Could not retrieve tax rate {$tax_rate_id}: " . $e->getMessage());
+                        $tax_rate_obj = null;
                     }
+                    if (!is_array($tax_rate_obj) || !isset($tax_rate_obj['inclusive'])) {
+                        return array('success' => false, 'message' => 'Could not read the tax rate on the Stripe subscription, so its tax setup is unknown. Nothing was changed; re-enable the rule to retry.');
+                    }
+                    $existing_tax_is_inclusive = !empty($tax_rate_obj['inclusive']);
                 }
             }
 
@@ -3179,6 +3268,46 @@ class MP_Stripe_Price_Updater {
                         )
                     );
                 }
+
+                // VAT reverse charge (business customers charged the net price): with tax-inclusive pricing,
+                // MemberPress strips the VAT out of the price it sends to Stripe through this filter, and the
+                // Stripe subscription has no tax on it. Run the same filter so these customers are charged
+                // what MemberPress itself would charge them at checkout, not the full gross price.
+                $vat_removed_ratio = 0.0;
+                $old_reversal = isset($subscription->tax_reversal_amount) ? floatval($subscription->tax_reversal_amount) : 0.0;
+                // Runs under Stripe automatic tax too: MemberPress applies this filter before its automatic-tax
+                // branch, and Stripe Tax applies a 0% reverse charge to these customers.
+                if (!$existing_has_tax_rates) {
+                    $user = $subscription->user();
+                    $filtered_price = class_exists('MeprHooks')
+                        ? MeprHooks::apply_filters('mepr_stripe_product_base_price', $price_for_stripe, $product, $user, $subscription)
+                        : apply_filters('mepr_stripe_product_base_price', $price_for_stripe, $product, $user, $subscription);
+                    $filtered_price = round(floatval($filtered_price), 2);
+                    if ($filtered_price > 0 && $filtered_price < $price_for_stripe) {
+                        $vat_removed_ratio = ($price_for_stripe - $filtered_price) / $filtered_price;
+                        $price_for_stripe = $filtered_price;
+                    } elseif ($old_reversal > 0 && $options->attr('tax_calc_type') === 'inclusive') {
+                        // This customer was charged the net price before, but MemberPress no longer strips
+                        // the VAT for them (settings or their VAT status changed). Charging the full gross
+                        // price with no tax would overcharge them, so leave it for a human.
+                        return array('success' => false, 'message' => 'VAT reverse-charge subscription, but MemberPress no longer removes the VAT for this customer. Skipped; update this subscription manually.');
+                    }
+                }
+
+                // What Stripe will actually charge: the new price minus the subscription's recurring coupon
+                $charged_price = $price_for_stripe;
+                if (!empty($coupon)) {
+                    if (!empty($coupon['percent_off'])) {
+                        $charged_price = $charged_price * (1 - floatval($coupon['percent_off']) / 100);
+                    } elseif (!empty($coupon['amount_off'])) {
+                        $coupon_currency = strtoupper($coupon['currency'] ?? $stripe_sub['currency'] ?? '');
+                        $charged_price -= $this->is_zero_decimal_currency($coupon_currency) ? floatval($coupon['amount_off']) : floatval($coupon['amount_off']) / 100;
+                    }
+                    if ($charged_price <= 0) {
+                        return array('success' => false, 'message' => 'Subscription coupon would bring the new price to zero or below. Skipped; update this subscription manually.');
+                    }
+                }
+                $charged_price = $this->round_for_currency($charged_price, $stripe_sub['currency'] ?? '');
 
                 // Use MemberPress method to get or create a price/plan ID
                 // MemberPress 1.14.0+ removed get_stripe_plan_id() in favor of get_stripe_price_id().
@@ -3267,8 +3396,25 @@ class MP_Stripe_Price_Updater {
                 'expand' => array('latest_invoice') // Include latest invoice in response for verification
             );
             
-            $updated_sub = $gateway->send_stripe_request("subscriptions/{$stripe_sub_id}", $update_data, 'post');
-            
+            try {
+                $updated_sub = $gateway->send_stripe_request("subscriptions/{$stripe_sub_id}", $update_data, 'post');
+            } catch (\Throwable $e) {
+                $updated_sub = array('error' => array('message' => $e->getMessage()));
+            }
+
+            // A timeout or dropped connection can hide an update Stripe actually applied. Check before calling
+            // it a failure, otherwise Stripe bills the new price while MemberPress keeps the old one.
+            if (!$updated_sub || !empty($updated_sub['error'])) {
+                try {
+                    $recheck = $gateway->send_stripe_request("subscriptions/{$stripe_sub_id}", array(), 'get');
+                    if (($recheck['items']['data'][0]['price']['id'] ?? null) === $new_price_id) {
+                        $updated_sub = $recheck;
+                    }
+                } catch (\Throwable $e) {
+                    // Keep the original error
+                }
+            }
+
             if (!$updated_sub || !empty($updated_sub['error'])) {
                 return array('success' => false, 'message' => 'Failed to update subscription: ' . ($updated_sub['error']['message'] ?? 'Unknown error'));
             }
@@ -3283,7 +3429,9 @@ class MP_Stripe_Price_Updater {
                     'api_mode' => $gateway->is_test_mode() ? 'test' : 'live',
                     'stripe_tax_is_inclusive' => $existing_tax_is_inclusive,
                     'stripe_has_tax' => $uses_automatic_tax || $existing_has_tax_rates,
-                    'charged_price' => $charged_price
+                    'charged_price' => $charged_price,
+                    'vat_removed_ratio' => $vat_removed_ratio,
+                    'currency' => $stripe_sub['currency'] ?? ''
                 );
             } else {
                 return array('success' => false, 'message' => 'Subscription update verification failed - price not updated correctly');
@@ -3293,6 +3441,24 @@ class MP_Stripe_Price_Updater {
         }
     }
     
+    private function is_zero_decimal_currency($currency) {
+        $currency = strtoupper((string) $currency);
+        if ($currency === '') {
+            return false;
+        }
+        if (class_exists('MeprCurrencyService') && method_exists('MeprCurrencyService', 'is_zero_decimal')) {
+            return MeprCurrencyService::is_zero_decimal($currency);
+        }
+        if (class_exists('MeprUtils') && method_exists('MeprUtils', 'is_zero_decimal_currency')) {
+            return MeprUtils::is_zero_decimal_currency($currency);
+        }
+        return in_array($currency, array('BIF', 'CLP', 'DJF', 'GNF', 'JPY', 'KMF', 'KRW', 'MGA', 'PYG', 'RWF', 'UGX', 'VND', 'VUV', 'XAF', 'XOF', 'XPF'), true);
+    }
+
+    private function round_for_currency($amount, $currency) {
+        return round(floatval($amount), $this->is_zero_decimal_currency($currency) ? 0 : 2);
+    }
+
     private function update_memberpress_subscription($subscription, $rule) {
         global $wpdb;
 
@@ -3304,16 +3470,31 @@ class MP_Stripe_Price_Updater {
             $tax_rate = (!isset($rule['stripe_has_tax']) || $rule['stripe_has_tax']) ? $subscription->tax_rate : 0;
 
             // Calculate based on whether Stripe subscription has inclusive or exclusive taxes
+            $currency = $rule['currency'] ?? '';
+            $decimals = $this->is_zero_decimal_currency($currency) ? 0 : 2;
+            $new_price = $this->round_for_currency($new_price, $currency);
+            $vat_removed_ratio = floatval($rule['vat_removed_ratio'] ?? 0);
+
+            // Reverse-charge subscriptions keep the would-be tax_rate but book no tax (Stripe charges 0% VAT).
+            // If MemberPress booked no tax on a paid subscription despite a rate, keep it that way, and
+            // likewise when the VAT was stripped from the price above.
+            $is_reverse_charge = floatval($subscription->tax_rate) > 0
+                && floatval($subscription->tax_amount) == 0
+                && floatval($subscription->price) > 0;
+            if ($vat_removed_ratio > 0 || $is_reverse_charge) {
+                $tax_rate = 0;
+            }
+
             if ($stripe_tax_is_inclusive && $tax_rate > 0) {
                 // Stripe has INCLUSIVE taxes
                 // User entered the TOTAL (with tax) - this is what they want customers to pay
                 // Convert to subtotal for MemberPress storage: subtotal = total / (1 + tax_rate/100)
-                $subtotal = $new_price / (1 + ($tax_rate / 100.00));
-                $subtotal = MeprUtils::format_float($subtotal, 2);
+                $subtotal = round($new_price / (1 + ($tax_rate / 100.00)), $decimals);
 
-                // Calculate tax amount from the subtotal
-                $new_tax_amount = round($subtotal * ($tax_rate / 100.00), 2, PHP_ROUND_HALF_DOWN);
-                $new_total = MeprUtils::format_float($subtotal + $new_tax_amount, 2);
+                // Keep the total exactly what Stripe charges and put any rounding cent in the tax, like
+                // MemberPress does (rebuilding the total from rounded parts can land a cent off).
+                $new_total = $new_price;
+                $new_tax_amount = round($new_total - $subtotal, $decimals);
                 $new_price_for_db = $subtotal;  // Store subtotal in price field
             } else {
                 // Stripe has EXCLUSIVE taxes (or no taxes)
@@ -3324,8 +3505,8 @@ class MP_Stripe_Price_Updater {
 
                 // If the subscription has taxes, calculate them
                 if ($tax_rate > 0) {
-                    $new_tax_amount = round($new_price * ($tax_rate / 100.00), 2, PHP_ROUND_HALF_DOWN);
-                    $new_total = MeprUtils::format_float($new_price + $new_tax_amount, 2);
+                    $new_tax_amount = round($new_price * ($tax_rate / 100.00), $decimals, PHP_ROUND_HALF_DOWN);
+                    $new_total = round($new_price + $new_tax_amount, $decimals);
                 }
             }
 
@@ -3339,8 +3520,12 @@ class MP_Stripe_Price_Updater {
             // VAT reverse charge stores the removed VAT in tax_reversal_amount. It's a fixed share of the price,
             // so scale it with the price change to keep it accurate.
             $old_reversal = isset($subscription->tax_reversal_amount) ? floatval($subscription->tax_reversal_amount) : 0;
-            if ($old_reversal > 0 && floatval($subscription->price) > 0) {
-                $fields['tax_reversal_amount'] = round($old_reversal * $new_price_for_db / floatval($subscription->price), 2);
+            if ($vat_removed_ratio > 0) {
+                // The VAT was stripped from the Stripe price above (see update_stripe_subscription); book it aside
+                $fields['tax_reversal_amount'] = round($new_price_for_db * $vat_removed_ratio, $decimals);
+                $formats[] = '%f';
+            } elseif ($old_reversal > 0 && floatval($subscription->price) > 0) {
+                $fields['tax_reversal_amount'] = round($old_reversal * $new_price_for_db / floatval($subscription->price), $decimals);
                 $formats[] = '%f';
             }
 
@@ -3541,71 +3726,6 @@ class MP_Stripe_Price_Updater {
                 </tbody>
             </table>
         </div>
-        
-        <script>
-        jQuery(document).ready(function($) {
-            // View job log buttons
-            $(document).on('click', '.view-job-log', function() {
-                var jobId = $(this).data('job-id');
-                showJobLogModal(jobId);
-            });
-        });
-        
-        function showJobLogModal(jobId) {
-            $.post(mpsp_ajax.ajax_url, {
-                action: 'mpsp_get_job_log',
-                job_id: jobId,
-                nonce: mpsp_ajax.nonce
-            }, function(response) {
-                if (response.success) {
-                    var logEntries = response.data;
-                    var modalHtml = '<div id="job-log-modal" style="position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.5); z-index: 100000; display: flex; align-items: center; justify-content: center;">' +
-                        '<div style="background: white; padding: 20px; border-radius: 5px; max-width: 90%; max-height: 90%; overflow: auto; box-shadow: 0 4px 6px rgba(0,0,0,0.1);">' +
-                        '<h3>Job Log History - ' + jobId.substring(0, 8) + '...</h3>' +
-                        '<div class="mpsp-table-container" style="max-height: 60vh; overflow-y: auto;">' +
-                        '<table class="wp-list-table widefat fixed striped mpsp-log-table">' +
-                        '<thead><tr><th>Date</th><th>Subscription ID</th><th>Old Price</th><th>New Price</th><th>Status</th><th>Message</th></tr></thead>' +
-                        '<tbody>';
-                    
-                    if (logEntries.length === 0) {
-                        modalHtml += '<tr><td colspan="6" style="text-align: center; padding: 20px;">No log entries found for this job.</td></tr>';
-                    } else {
-                        logEntries.forEach(function(entry) {
-                            var statusClass = entry.status === 'success' ? 'mpsp-status-success' : 'mpsp-status-error';
-                            modalHtml += '<tr>' +
-                                '<td>' + entry.updated_at + '</td>' +
-                                '<td>' + entry.subscription_id + '</td>' +
-                                '<td>' + entry.old_price + '</td>' +
-                                '<td>' + entry.new_price + '</td>' +
-                                '<td><span class="' + statusClass + '">' + entry.status.charAt(0).toUpperCase() + entry.status.slice(1) + '</span></td>' +
-                                '<td><div class="mpsp-truncate" title="' + entry.message + '">' + entry.message + '</div></td>' +
-                                '</tr>';
-                        });
-                    }
-                    
-                    modalHtml += '</tbody></table></div>' +
-                        '<div style="margin-top: 20px; text-align: right;">' +
-                        '<button type="button" onclick="closeJobLogModal()" class="button button-primary">Close</button>' +
-                        '</div></div></div>';
-                    
-                    $('body').append(modalHtml);
-                } else {
-                    alert('Error loading job log: ' + response.data);
-                }
-            });
-        }
-        
-        function closeJobLogModal() {
-            $('#job-log-modal').remove();
-        }
-        
-        // Close modal when clicking outside
-        $(document).on('click', '#job-log-modal', function(e) {
-            if (e.target === this) {
-                closeJobLogModal();
-            }
-        });
-        </script>
         <?php
     }
     
@@ -3628,117 +3748,6 @@ class MP_Stripe_Price_Updater {
             'display' => __('Every 5 Minutes', 'mpsp')
         );
         return $schedules;
-    }
-    
-    public function cleanup_logs() {
-        try {
-            global $wpdb;
-            
-            // Clean up old jobs - keep only last 50 jobs to maintain performance
-            $old_jobs = $wpdb->get_results(
-                "SELECT id FROM {$wpdb->prefix}mpsp_jobs 
-                 ORDER BY started_at DESC 
-                 LIMIT 50, 999999", // Skip first 50, get the rest
-                ARRAY_A
-            );
-            
-            if (!empty($old_jobs)) {
-                $job_ids_to_delete = array_column($old_jobs, 'id');
-                $job_ids_placeholders = implode(',', array_fill(0, count($job_ids_to_delete), '%d'));
-                
-                // Delete entries first (foreign key constraint)
-                $wpdb->query($wpdb->prepare(
-                    "DELETE FROM {$wpdb->prefix}mpsp_entries 
-                     WHERE job_id IN ($job_ids_placeholders)",
-                    ...$job_ids_to_delete
-                ));
-                
-                // Then delete the jobs
-                $wpdb->query($wpdb->prepare(
-                    "DELETE FROM {$wpdb->prefix}mpsp_jobs 
-                     WHERE id IN ($job_ids_placeholders)",
-                    ...$job_ids_to_delete
-                ));
-            }
-            
-            // Clean up orphaned detailed job logs from old options system (legacy cleanup)
-            $orphaned_logs = $wpdb->get_results(
-                "SELECT option_name FROM {$wpdb->options} 
-                 WHERE option_name LIKE 'mpsp_detailed_job_log_%' 
-                 LIMIT 50"
-            );
-            
-            foreach ($orphaned_logs as $option) {
-                delete_option($option->option_name);
-            }
-            
-            // Clean up legacy options that are no longer used
-            $legacy_options = array(
-                'mpsp_job_reports',
-                'mpsp_price_update_log'
-            );
-            
-            foreach ($legacy_options as $option_name) {
-                if (get_option($option_name, false) !== false) {
-                    delete_option($option_name);
-                }
-            }
-            
-            // Clean up stuck job status with intelligent timeout calculation
-            global $wpdb;
-            $current_job = $wpdb->get_row(
-                "SELECT * FROM {$wpdb->prefix}mpsp_jobs WHERE current_job = 1 AND status = 'running'"
-            );
-            if ($current_job && !empty($current_job->started_at)) {
-                $started_time = strtotime($current_job->started_at);
-                if ($started_time) {
-                    // Calculate expected job duration based on total subscriptions
-                    $total_subscriptions = intval($current_job->total_subscriptions ?? 0);
-                    $max_per_cycle = 25;
-                    $cycle_duration = 5 * 60; // 5 minutes in seconds
-                    
-                    // Estimate cycles needed: total subscriptions / max per cycle (rounded up)
-                    $estimated_cycles = ceil($total_subscriptions / $max_per_cycle);
-                    // Double the estimation due to WordPress cron unpredictability
-                    $estimated_duration = $estimated_cycles * $cycle_duration * 2;
-                    
-                    // Add buffer time: 50% extra + minimum 2 hours for safety
-                    $buffer_time = max($estimated_duration * 0.5, 7200); // minimum 2 hours buffer
-                    $timeout_duration = $estimated_duration + $buffer_time;
-                    
-                    // Minimum timeout of 4 hours, maximum of 1 week for sanity
-                    $timeout_duration = max(14400, min($timeout_duration, 604800)); // 4 hours - 1 week
-                    
-                    $elapsed_time = time() - $started_time;
-                    if ($elapsed_time > $timeout_duration) {
-                        // Log the cleanup for debugging
-                        error_log(sprintf(
-                            'MPSP: Cleaning up stuck job after %d hours. Job had %d total subscriptions, estimated %d cycles, timeout was %d hours.',
-                            round($elapsed_time / 3600, 1),
-                            $total_subscriptions,
-                            $estimated_cycles,
-                            round($timeout_duration / 3600, 1)
-                        ));
-                        
-                        // Mark the stuck job as failed in database
-                        $wpdb->update(
-                            $wpdb->prefix . 'mpsp_jobs',
-                            array(
-                                'status' => 'failed',
-                                'completed_at' => current_time('mysql'),
-                                'current_job' => 0
-                            ),
-                            array('id' => $current_job->id),
-                            array('%s', '%s', '%d'),
-                            array('%d')
-                        );
-                    }
-                }
-            }
-            
-        } catch (\Throwable $e) {
-            error_log('MPSP log cleanup error: ' . $e->getMessage());
-        }
     }
     
     public function deactivate() {
@@ -3790,6 +3799,7 @@ class MP_Stripe_Price_Updater {
             completed_at datetime NULL,
             last_activity_at datetime NOT NULL,
             current_job tinyint(1) NOT NULL DEFAULT 0,
+            retry_failed tinyint(1) NOT NULL DEFAULT 0,
             PRIMARY KEY (id),
             KEY rule_id (rule_id),
             KEY status (status),

@@ -50,9 +50,10 @@ if (!self::use_automatic_tax() && $sub->tax_rate > 0 && $sub->tax_amount > 0) {
 - **Stripe automatic tax** (`MeprStripeGateway::use_automatic_tax()`): Stripe calculates tax itself (`automatic_tax.enabled` on the subscription), no tax rates are attached, and inclusive/exclusive lives on the price's `tax_behavior`. Tax rates can't be combined with automatic tax.
 - **Multi-currency**: subscriptions can have their own `currency`. Rule prices are in the site's primary currency, so the plugin skips subscriptions billed in any other currency.
 - **Shopping cart**: still one MP subscription ↔ one Stripe subscription with one item. But cart subs start with a local placeholder `subscr_id` (`mc-sub-...` in membercore) until Stripe creates the real one, and that can fail and stay forever. The queries only pick up `subscr_id LIKE 'sub\_%'`.
-- **Coupons**: MP puts the FULL price on the Stripe subscription and attaches a Stripe coupon (`duration: forever`), but stores the DISCOUNTED price itself. The coupon stays after our price swap, so the plugin stores `new price − discount` in MP (`charged_price`). Coupons with any other duration are skipped with an error.
+- **Coupons**: MP puts the FULL price on the Stripe subscription and attaches a Stripe coupon (`duration: forever`), but stores the DISCOUNTED price itself. The coupon stays after our price swap, so the plugin stores `new price − discount` in MP (`charged_price`). Coupons with any other duration are skipped with an error. Subscriptions with an ongoing (`standard` mode) MemberPress coupon but NO Stripe coupon (resumed subs, paid trial + coupon at Checkout, coupon below the minimum charge: the discount is baked into the Stripe price) are skipped with an error, since the rule's full price would remove their discount.
+- **Reverse charge in MP**: if a paid subscription has a `tax_rate` but `tax_amount` 0 (reverse charge), or its VAT was stripped, the plugin keeps booking no tax.
 - **Billing terms changed on the membership**: `get_stripe_price_id()` builds the price from the subscription's terms but caches it under the membership's current terms. If they differ, the plugin skips the subscription so it doesn't poison that cache.
-- **VAT reverse charge**: `tax_reversal_amount` is scaled with the price change.
+- **VAT reverse charge**: with tax-inclusive pricing, MemberPress charges qualifying business customers the net price by running `mepr_stripe_product_base_price` (`MeprVatTaxCtrl::maybe_apply_vat_removal`) before creating the Stripe price. The plugin runs the same filter on subscriptions with no Stripe tax rates (including under Stripe automatic tax, where MemberPress applies it too), sends the net price to Stripe, and books the stripped VAT in `tax_reversal_amount`. If a sub had a reversal but MemberPress no longer strips VAT for it (inclusive mode), it's skipped with an error instead of charging the gross. Otherwise (exclusive mode) `tax_reversal_amount` is scaled with the price change.
 
 **Key Point**: The subscription's Stripe configuration is determined by the **global MemberPress setting at the time of creation**. This setting is NOT stored with the subscription, so we cannot reliably determine later whether a subscription was created with inclusive or exclusive taxes.
 
@@ -81,10 +82,10 @@ $stripe_sub = $gateway->send_stripe_request("subscriptions/{$stripe_sub_id}", ar
 $uses_automatic_tax = !empty($stripe_sub['automatic_tax']['enabled']);
 if ($uses_automatic_tax) {
     $existing_tax_is_inclusive = ($stripe_sub['items']['data'][0]['price']['tax_behavior'] ?? '') === 'inclusive';
-} elseif ($tax_rate_id = $stripe_sub['items']['data'][0]['tax_rates'][0]['id'] ?? null) {
-    // 3. Tax rates: look up the tax rate to check if it's inclusive
-    $tax_rate_obj = $gateway->send_stripe_request("tax_rates/{$tax_rate_id}", array(), 'get');
-    $existing_tax_is_inclusive = !empty($tax_rate_obj['inclusive']);
+} elseif (!empty($stripe_sub['items']['data'][0]['tax_rates'])) {
+    // 3. Tax rates: the subscription item carries the full tax rate object, `inclusive` included.
+    //    Only if it's missing, look the rate up; if that fails, FAIL the subscription (never guess).
+    $existing_tax_is_inclusive = !empty($stripe_sub['items']['data'][0]['tax_rates'][0]['inclusive']);
 }
 
 // 4. Under automatic tax, the NEW price's tax_behavior wins (MemberPress sets it from the
@@ -355,9 +356,15 @@ So inclusive and exclusive versions are cached separately.
 ### Error Handling
 
 If tax rate detection fails:
-- Defaults to treating price as exclusive (safer assumption)
-- Logs error for debugging
-- Continues with update (doesn't fail completely)
+- The subscription fails with an error and nothing is changed. Guessing "exclusive" on an inclusive subscription would add tax on top and overcharge the customer
+- If the Stripe update call errors or times out, the plugin re-reads the subscription; if the new price is on it, the update counts as done and MemberPress is updated too
+
+Rounding:
+- Inclusive tax: MemberPress `total` = exactly the entered price (what Stripe charges); the rounding cent goes into `tax_amount`
+- Zero-decimal currencies (JPY etc.) are rounded to whole units
+
+"Already at target price" pre-check:
+- Only skips when the stored price can be trusted: no tax, no coupon, no VAT reversal. Otherwise the stored subtotal can't be compared to the rule price, so the subscription is processed (harmless if it was already right)
 
 Job processing:
 - All catches use `\Throwable`, so PHP `Error`s (e.g. a removed MemberPress method) become error entries instead of killing the cron run
@@ -366,7 +373,12 @@ Job processing:
 - Each subscription gets a `processing` entry BEFORE it's touched, then updated with the result. If PHP dies mid-update (memory/time limit), the row stays `processing` and the subscription isn't retried forever
 - `check_database_version()` runs on `init` (every request, including cron and AJAX), so the widened enums exist before anything writes `processing`/`unknown`
 - `maybe_stop_jobs_for_new_version()` also runs on `init`: once per plugin version (tracked in the `mpsp_jobs_reset_version` option) it cancels every unfinished job and disables every rule, so nothing from an older version keeps running. The admin reviews settings and starts a fresh job. Finished job history and logs are kept. Deliberately not tied to activation/upgrade hooks, which zip-upload updates can skip
-- Automatic cron runs also skip subscriptions that already failed (or were left `processing`) on this rule, so they aren't retried every 5 minutes with a new email each time; "Process Now" still retries them
+- Automatic cron runs also skip subscriptions that already failed (or were left `processing`) on this rule, so they aren't retried every 5 minutes with a new email each time; "Process Now" (saving or re-enabling a rule) still retries them. Each job stores this as `retry_failed` and keeps the same pool for its whole life
+- A job completes when nothing is left in its pool (not by comparing counters to the starting total). The rule auto-disables only if no subscriptions still match
+- Only one processing run at a time: cron and "Process Now" share a MySQL named lock (`GET_LOCK`, falls back to unlocked if the DB can't do named locks). "Process Now" also refuses while a job is running
+- Delete Job / Delete Rule / Purge refuse while a job is running (cancel first); the batch loop also stops if its job row is no longer `running`
+- There is no log pruning: old entries are how the plugin knows which subscriptions a rule already updated, so deleting them would cause repeat updates
+- The completion email CSV is written to a random folder in the system temp dir (not uploads) and deleted after sending. CSV text columns are prefixed with `'` if they start with a formula character
 
 ---
 
