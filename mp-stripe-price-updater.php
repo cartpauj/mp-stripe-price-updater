@@ -1191,7 +1191,7 @@ class MP_Stripe_Price_Updater {
                     return;
                 }
                 
-                if (!confirm('FINAL WARNING: You are about to permanently delete all data. Type YES in the next prompt to confirm.')) {
+                if (!confirm('FINAL WARNING: You are about to permanently delete all data. In the next box you will type DELETE ALL DATA to confirm.')) {
                     return;
                 }
                 
